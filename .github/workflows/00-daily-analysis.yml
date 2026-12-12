@@ -1,9 +1,14 @@
 name: 每日股票分析
 
 on:
-  # 定时触发 - 每天北京时间 18:00 (UTC 10:00)
+  # 定时触发 - 周一到周五。GitHub 的 cron 不支持读取变量，所以这里列出多个候选时间点，
+  # 由仓库 Variable `DAILY_RUN_TIME`（北京时间 HH:MM，可选 15:30 / 18:00 / 20:00）
+  # 决定实际运行哪一个，其余时间点会在「判断是否运行」一步直接跳过。
+  # 修改运行时间无需改动本文件；新增时间点才需要在本文件加一条 cron 并更新对照表。
   schedule:
-    - cron: '0 10 * * 1-5'     # 周一到周五，UTC 10:00 = 北京时间 18:00
+    - cron: '30 7 * * 1-5'     # 北京时间 15:30（A 股收盘后）
+    - cron: '0 10 * * 1-5'     # 北京时间 18:00（默认）
+    - cron: '0 12 * * 1-5'     # 北京时间 20:00
   
   # 手动触发
   workflow_dispatch:
@@ -38,29 +43,75 @@ jobs:
     timeout-minutes: ${{ fromJSON(vars.ANALYSIS_TIMEOUT_MINUTES || '30') }}
     
     steps:
+      # 手动触发一律运行；定时触发时只保留与 DAILY_RUN_TIME（北京时间 HH:MM）对应的那一个时间点。
+      # 用触发本次运行的 cron 表达式来匹配，而不是比较"当前时间"：GitHub 的定时任务可能延迟
+      # 数分钟甚至更久，按当前时间比对会在延迟时漏跑。该 Variable 未配置时默认 18:00。
+      # 注意：DAILY_RUN_TIME 只能填上方 schedule 里列出的时间（15:30 / 18:00 / 20:00）；
+      # 要用其它时间，请在上方新增一个 cron 条目并同步下方对照表。
+      - name: 判断是否运行
+        env:
+          DAILY_RUN_TIME: ${{ vars.DAILY_RUN_TIME }}
+        run: |
+          if [ "${{ github.event_name }}" != "schedule" ]; then
+            echo "手动触发，继续运行"
+            echo "skip_remaining=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          TRIGGERED_CRON="${{ github.event.schedule }}"
+          # 去掉页面填写时可能带上的首尾空格与全角冒号，避免拼写差异导致静默不运行
+          WANT_SH="${DAILY_RUN_TIME:-18:00}"
+          WANT_SH="${WANT_SH//[[:space:]]/}"
+          WANT_SH="${WANT_SH//：/:}"
+          # 北京时间 HH:MM -> 对应的 cron 表达式（分 时 * * 1-5，UTC）
+          case "$WANT_SH" in
+            15:30) WANT_CRON='30 7 * * 1-5' ;;
+            18:00) WANT_CRON='0 10 * * 1-5' ;;
+            20:00) WANT_CRON='0 12 * * 1-5' ;;
+            *)
+              echo "::error::DAILY_RUN_TIME 的值 '$WANT_SH' 不在可选范围内，请填 15:30、18:00 或 20:00"
+              exit 1
+              ;;
+          esac
+          echo "设定运行时间: $WANT_SH ($WANT_CRON) | 本次触发的定时点: $TRIGGERED_CRON"
+          echo "当前北京时间: $(TZ='Asia/Shanghai' date '+%H:%M')"
+          if [ "$TRIGGERED_CRON" = "$WANT_CRON" ]; then
+            echo "是设定的时间点，继续运行"
+            echo "skip_remaining=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "不是设定的时间点，跳过本次运行"
+            echo "skip_remaining=true" >> "$GITHUB_OUTPUT"
+          fi
+        id: run_gate
+
       - name: 随机延迟（避免固定时间访问）
+        if: steps.run_gate.outputs.skip_remaining != 'true'
         run: sleep $((RANDOM % 60))  # 随机延迟0-60秒启动
       
       - name: 检出代码
+        if: steps.run_gate.outputs.skip_remaining != 'true'
         uses: actions/checkout@v5
       
       - name: 设置 Python 环境
+        if: steps.run_gate.outputs.skip_remaining != 'true'
         uses: actions/setup-python@v6
         with:
           python-version: '3.11'
           cache: 'pip'
       
       - name: 安装依赖
+        if: steps.run_gate.outputs.skip_remaining != 'true'
         run: |
           pip install --upgrade pip
           pip install -r requirements.txt
           python -c "import futu; print('✅ futu SDK import OK')"
       
       - name: 创建必要目录
+        if: steps.run_gate.outputs.skip_remaining != 'true'
         run: |
           mkdir -p data logs reports
       
       - name: 执行股票分析
+        if: steps.run_gate.outputs.skip_remaining != 'true'
         env:
           # ==========================================
           # AI 配置
@@ -605,7 +656,7 @@ jobs:
       
       - name: 上传分析报告
         uses: actions/upload-artifact@v6
-        if: always()
+        if: always() && steps.run_gate.outputs.skip_remaining != 'true'
         with:
           name: analysis-reports-${{ github.run_number }}
           path: |
@@ -614,7 +665,7 @@ jobs:
           retention-days: 30
       
       - name: 显示运行结果
-        if: always()
+        if: always() && steps.run_gate.outputs.skip_remaining != 'true'
         run: |
           echo ""
           echo "=========================================="

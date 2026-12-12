@@ -78,6 +78,9 @@ run.sh
 
 verify_*.py
 
+# 个人学习工作区（炒股术语课件，与上游代码无关，不提交）
+/learning/
+
 # ignore local AI workspace artifacts, but keep the Claude compatibility skill entry versioned
 .claude/*
 !.claude/skills
