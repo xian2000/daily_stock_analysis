@@ -27,6 +27,16 @@ on:
         required: false
         default: false
         type: boolean
+      report_type:
+        description: '本次报告类型（repository = 沿用仓库设置，用于定时任务与日常手动运行）'
+        required: false
+        default: 'repository'
+        type: choice
+        options:
+          - repository   # 沿用仓库 Variable/Secret 里的 REPORT_TYPE（未配置则为 simple）
+          - brief        # 每只股票一行：信号、评分、一句话结论
+          - simple       # 每只股票一段（上游默认）
+          - full         # 完整报告
 
 # 并发控制：同一时间只运行一个分析任务
 concurrency:
@@ -557,7 +567,15 @@ jobs:
 
           # 判断运行模式
           MODE="${{ github.event.inputs.mode || 'full' }}"
-          
+
+          # 报告类型：手动触发时可在下拉框临时指定 brief / simple / full；
+          # 选 repository 或定时触发时，沿用仓库 Variable/Secret 里的 REPORT_TYPE。
+          INPUT_REPORT_TYPE="${{ github.event.inputs.report_type || 'repository' }}"
+          if [ "$INPUT_REPORT_TYPE" != "repository" ]; then
+            export REPORT_TYPE="$INPUT_REPORT_TYPE"
+            echo "🎨 本次报告类型（手动指定）: $REPORT_TYPE"
+          fi
+
           echo "=========================================="
           echo "🚀 A股自选股智能分析系统"
           echo "=========================================="
@@ -659,10 +677,11 @@ jobs:
         if: always() && steps.run_gate.outputs.skip_remaining != 'true'
         with:
           name: analysis-reports-${{ github.run_number }}
+          # 只上传报告，不上传 logs/：调试日志里含发给模型的完整请求内容（新闻正文等），
+          # 且对日常排障帮助不大。保留 1 天，需要留档请在当天下载。
           path: |
             reports/
-            logs/
-          retention-days: 30
+          retention-days: 1
       
       - name: 显示运行结果
         if: always() && steps.run_gate.outputs.skip_remaining != 'true'
