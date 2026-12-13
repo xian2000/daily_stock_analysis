@@ -1,0 +1,184 @@
+name: 父亲每日股票分析
+
+# 这是父亲那份的精简版，完整版见 00-daily-analysis.yml；新增数据源/通知渠道时两份都要改。
+# 与 00 的区别：
+# - 绑定 Environment `DAD`（00 绑定 STOCK_LIST）。GitHub 取值优先级 Environment > Repository > Organization，
+#   所以父亲的 STOCK_LIST / SERVERCHAN3_SENDKEY / REPORT_TYPE 配在 DAD 里；模型相关配置
+#   （LITELLM_CONFIG_YAML / LITELLM_CONFIG / LLM_ANTHROPIC_API_KEY / TAVILY_API_KEYS / PER_STOCK_TIMEOUT_SECONDS）
+#   只在仓库级配了一份，下方同名表达式会自动回落，无需重复配置。
+# - 运行时间写死，不读取 DAILY_RUN_TIME，因此没有 00 里的「判断是否运行」闸门。
+# - 并发组 dad-stock-analysis 与 00 的 stock-analysis 不同，两份不会互相排队或取消。
+
+on:
+  # GitHub 的 cron 是 UTC。北京时间 = UTC+8，北京时间 18:20 = UTC 10:20，周一到周五。
+  # 与 00 的 18:00（UTC 10:00）错开 20 分钟，避免两份同时抢同一数据源的限流额度。
+  schedule:
+    - cron: '20 10 * * 1-5'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: '运行模式'
+        required: true
+        default: 'full'
+        type: choice
+        options:
+          - full
+          - market-only
+          - stocks-only
+      force_run:
+        description: '强制运行（跳过交易日检查）'
+        required: false
+        default: false
+        type: boolean
+      report_type:
+        description: '本次报告类型（repository = 沿用 DAD Environment 里的 REPORT_TYPE）'
+        required: false
+        default: 'repository'
+        type: choice
+        options:
+          - repository
+          - brief
+          - simple
+          - full
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dad-stock-analysis
+  cancel-in-progress: false
+
+jobs:
+  dad_analyze:
+    runs-on: ubuntu-latest
+    environment: DAD
+    timeout-minutes: 30
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v5
+
+      - name: 设置 Python 环境
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: 安装依赖
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+          python -c "import futu; print('✅ futu SDK import OK')"
+
+      - name: 创建必要目录
+        run: |
+          mkdir -p data logs reports
+
+      - name: 执行股票分析
+        env:
+          # ---- 模型（仓库级配置，DAD 未配时自动回落）----
+          LITELLM_CONFIG: ${{ vars.LITELLM_CONFIG || secrets.LITELLM_CONFIG }}
+          LITELLM_CONFIG_YAML: ${{ vars.LITELLM_CONFIG_YAML || secrets.LITELLM_CONFIG_YAML }}
+          LLM_ANTHROPIC_API_KEY: ${{ secrets.LLM_ANTHROPIC_API_KEY }}
+          # ---- 搜索 ----
+          TAVILY_API_KEYS: ${{ secrets.TAVILY_API_KEYS }}
+          # ---- 数据源 ----
+          TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
+          TICKPLUS_API_KEY: ${{ secrets.TICKPLUS_API_KEY }}
+          MAX_WORKERS: ${{ vars.MAX_WORKERS || secrets.MAX_WORKERS || '1' }}
+          REALTIME_SOURCE_PRIORITY: ${{ vars.REALTIME_SOURCE_PRIORITY }}
+          ENABLE_CHIP_DISTRIBUTION: ${{ vars.ENABLE_CHIP_DISTRIBUTION || secrets.ENABLE_CHIP_DISTRIBUTION || 'false' }}
+          PER_STOCK_TIMEOUT_SECONDS: ${{ vars.PER_STOCK_TIMEOUT_SECONDS || secrets.PER_STOCK_TIMEOUT_SECONDS }}
+          # ---- 运行控制 ----
+          TRADING_DAY_CHECK_ENABLED: ${{ vars.TRADING_DAY_CHECK_ENABLED || secrets.TRADING_DAY_CHECK_ENABLED || 'true' }}
+          MARKET_REVIEW_ENABLED: ${{ vars.MARKET_REVIEW_ENABLED || secrets.MARKET_REVIEW_ENABLED || 'true' }}
+          MARKET_REVIEW_REGION: ${{ vars.MARKET_REVIEW_REGION || secrets.MARKET_REVIEW_REGION || 'cn' }}
+          MARKET_REVIEW_COLOR_SCHEME: ${{ vars.MARKET_REVIEW_COLOR_SCHEME || secrets.MARKET_REVIEW_COLOR_SCHEME || 'green_up' }}
+          REPORT_TYPE: ${{ vars.REPORT_TYPE || secrets.REPORT_TYPE || 'simple' }}
+          REPORT_SHOW_LLM_MODEL: ${{ vars.REPORT_SHOW_LLM_MODEL || secrets.REPORT_SHOW_LLM_MODEL || 'true' }}
+          REPORT_LANGUAGE: ${{ vars.REPORT_LANGUAGE || secrets.REPORT_LANGUAGE || '' }}
+          LOG_LEVEL: INFO
+          # ---- 通知（父亲的 SERVERCHAN3_SENDKEY 配在 DAD 里）----
+          SERVERCHAN3_SENDKEY: ${{ secrets.SERVERCHAN3_SENDKEY }}
+          # ---- 自选股（父亲的 STOCK_LIST 配在 DAD 里）----
+          STOCK_LIST_CONFIG: ${{ vars.STOCK_LIST || secrets.STOCK_LIST }}
+        run: |
+          # 解析自选股配置：DAD 的 STOCK_LIST（variable/secret）→ runner 环境变量 STOCK_LIST → 最小默认值。
+          # 父亲份建议在 DAD 里显式配置 STOCK_LIST：若未配置，secrets.STOCK_LIST 会回落到仓库级（即 00 那份用的自选股）。
+          if [ -n "${STOCK_LIST_CONFIG:-}" ]; then
+            export STOCK_LIST="$STOCK_LIST_CONFIG"
+          elif [ -z "${STOCK_LIST:-}" ]; then
+            export STOCK_LIST="600519"
+          fi
+
+          # 处理 LITELLM YAML 配置文件（内容里用 os.environ/LLM_ANTHROPIC_API_KEY 引用 Key）
+          if [ -n "$LITELLM_CONFIG_YAML" ] && [ -n "$LITELLM_CONFIG" ]; then
+            echo "📝 使用 GitHub Actions Secrets/Variables 中的 LITELLM_CONFIG_YAML 配置"
+            # 确保目录存在
+            mkdir -p "$(dirname "$LITELLM_CONFIG")"
+            # 写入配置文件（覆盖已有文件）
+            echo "$LITELLM_CONFIG_YAML" > "$LITELLM_CONFIG"
+            echo "✅ LITELLM 配置文件已写入: $LITELLM_CONFIG"
+          fi
+
+          # 判断运行模式
+          MODE="${{ github.event.inputs.mode || 'full' }}"
+          # 报告类型：手动触发时可临时指定 brief / simple / full；选 repository 或定时触发时沿用 DAD 里的 REPORT_TYPE。
+          INPUT_REPORT_TYPE="${{ github.event.inputs.report_type || 'repository' }}"
+          if [ "$INPUT_REPORT_TYPE" != "repository" ]; then
+            export REPORT_TYPE="$INPUT_REPORT_TYPE"
+            echo "🎨 本次报告类型（手动指定）: $REPORT_TYPE"
+          fi
+
+          echo "=========================================="
+          echo "🚀 父亲份 A股自选股智能分析"
+          echo "⏰ 时间: $(TZ='Asia/Shanghai' date '+%Y-%m-%d %H:%M:%S')"
+          echo "🎯 运行模式: $MODE"
+          echo "📋 配置检查"
+          echo "  AI 模型:    $([ -n "$LITELLM_CONFIG_YAML" ] && [ -n "$LLM_ANTHROPIC_API_KEY" ] && echo '✅ 已配置' || echo '❌ 未配置')"
+          echo "  Tavily:     $([ -n "$TAVILY_API_KEYS" ] && echo '✅ 已配置' || echo '⚪ 未配置')"
+          echo "  Server酱:   $([ -n "$SERVERCHAN3_SENDKEY" ] && echo '✅ 已配置' || echo '❌ 未配置')"
+          # 数自选股个数（不打印代码本身）。用 awk 按逗号切分，
+          # 不用 `tr ',' '\n'`：runner 上的 tr 不把 \n 当换行，会把两只数成 1 只。
+          STOCK_COUNT="$(printf '%s' "$STOCK_LIST" | awk -F',' '{n=0; for(i=1;i<=NF;i++) if($i ~ /[0-9A-Za-z]/) n++; print n}')"
+          echo "  自选股数量: ${STOCK_COUNT:-0}"
+          echo "  报告类型:   $REPORT_TYPE"
+          echo "=========================================="
+
+          # 构建命令行参数
+          FORCE_RUN_ARG=""
+          if [ "${{ github.event.inputs.force_run }}" = "true" ]; then
+            FORCE_RUN_ARG="--force-run"
+            echo "⚡ 已启用强制运行模式（跳过交易日检查）"
+          fi
+
+          # 执行分析
+          if [ "$MODE" = "market-only" ]; then
+            python main.py --market-review $FORCE_RUN_ARG
+          elif [ "$MODE" = "stocks-only" ]; then
+            python main.py --no-market-review $FORCE_RUN_ARG
+          else
+            python main.py $FORCE_RUN_ARG
+          fi
+
+      - name: 上传分析报告
+        uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: dad-analysis-reports-${{ github.run_number }}
+          # 只上传报告，不上传 logs/（调试日志含发给模型的完整请求内容）。保留 1 天。
+          path: |
+            reports/
+          retention-days: 1
+
+      - name: 显示运行结果
+        if: always()
+        run: |
+          echo "=========================================="
+          echo "📊 分析完成"
+          echo "=========================================="
+          if [ -d "reports" ] && [ "$(ls -A reports 2>/dev/null)" ]; then
+            echo "生成的报告:"
+            ls -la reports/
+          else
+            echo "⚠️ 未生成报告文件"
+          fi
