@@ -466,6 +466,8 @@ Common cron examples:
 | `'0 10 * * *'` | Daily 18:00 (Beijing) |
 | `'0 2 * * 1-5'` | Mon-Fri 10:00 (Beijing) |
 
+**Scheduled runs may fire hours early**: GitHub's schedule drift under peak load is not limited to a few minutes of delay — runs may also fire hours early (2.5–5.5 hours early was observed in Dec 2026). Running immediately on an early trigger would use intraday data, so scheduled runs first perform a "market-close wait": they wait until the configured time slot (and never earlier than 15:10 Beijing, 10 minutes after the A-share close) before running; if the configured time has already passed, they run immediately. Manual triggers are unaffected. The wait is bounded by the job's `timeout-minutes` (default 420 minutes) — if the trigger fires too early, the run fails without pushing or consuming notification/search quota.
+
 ### Modify Watchlist
 
 Method 1: Modify repo Secret `STOCK_LIST`
@@ -480,7 +482,7 @@ git push
 ### FAQ
 
 **Q: Why isn't the scheduled task running?**
-A: GitHub Actions scheduled tasks may have 5-15 minute delays, and only trigger when repo has activity. Long periods without commits may cause workflow to be disabled.
+A: GitHub Actions scheduled tasks may have 5-15 minute delays, and only trigger when repo has activity. Long periods without commits may cause workflow to be disabled. Under peak load runs may also fire hours early — the workflows have a built-in "market-close wait" to cover that (see Scheduling above).
 
 **Q: How to view historical reports?**
 A: Actions → Select run record → Artifacts → Download `analysis-reports-xxx`
