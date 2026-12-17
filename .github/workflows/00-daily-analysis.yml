@@ -49,9 +49,10 @@ jobs:
     # 兼容误将 STOCK_LIST 配到同名 Environment variables 的场景；
     # 推荐位置仍是 Settings -> Secrets and variables -> Actions -> Repository variables。
     environment: STOCK_LIST
-    # 添加超时限制，防止任务卡死。默认须容纳「收盘等待」（定时触发早到时最长等约 6 小时）
-    # 加分析时长（约 15-25 分钟）；用 Variable ANALYSIS_TIMEOUT_MINUTES 覆盖时需一并考虑等待时长。
-    timeout-minutes: ${{ fromJSON(vars.ANALYSIS_TIMEOUT_MINUTES || '420') }}
+    # 添加超时限制，防止任务卡死。默认须容纳「收盘等待」（等待上限 320 分钟）加分析时长
+    # （约 15-25 分钟），并低于 GitHub 单任务 6 小时硬上限；用 Variable ANALYSIS_TIMEOUT_MINUTES
+    # 覆盖时需一并考虑等待时长。
+    timeout-minutes: ${{ fromJSON(vars.ANALYSIS_TIMEOUT_MINUTES || '355') }}
     
     steps:
       # 手动触发一律运行；定时触发时只保留与 DAILY_RUN_TIME（北京时间 HH:MM）对应的那一个时间点。
@@ -95,10 +96,12 @@ jobs:
           fi
         id: run_gate
 
-      # GitHub 的 schedule 在高峰期可能提前数小时触发（2026-12-15 提前约 2.5h、12-16 提前约 5.5h），
-      # 触发即跑会拿到盘中数据。定时运行先等到「设定时间点（且不早于北京时间 15:10，收盘后 10 分钟）」
-      # 再继续，晚于该时间则直接运行；手动触发不等待。提前太久（超出 timeout-minutes）时任务失败，
-      # 不推送、不消耗推送/搜索额度。法定节假日时程序会先等待再自行跳过交易日检查，只是多占 runner 时长。
+      # GitHub 的 schedule 在高峰期可能偏离数小时（2026-12-15 提前约 2.5h、12-16 提前约 5.5h、
+      # 12-17 延迟约 10h），触发即跑会拿到盘中数据，晚于目标时间则直接运行。定时运行先等到
+      # 「设定时间点（且不早于北京时间 15:10，收盘后 10 分钟）」再继续；手动触发不等待。
+      # 等待上限 320 分钟：偏离过远时 GitHub 单任务 6 小时硬上限本来也睡不完，与其被杀
+      # 不如快速失败（不推送、不消耗推送/搜索额度），收盘后可手动触发补跑。
+      # 法定节假日时程序会先等待再自行跳过交易日检查，只是多占 runner 时长。
       - name: 收盘等待（定时早到时等到设定时间点再运行）
         if: github.event_name == 'schedule' && steps.run_gate.outputs.skip_remaining != 'true'
         env:
@@ -106,12 +109,18 @@ jobs:
         run: |
           WANT="${WAIT_TARGET:-18:00}"
           FLOOR="15:10"   # A 股 15:00 收盘，留 10 分钟数据缓冲
+          MAX_WAIT=320    # 等待上限（分钟），须与 timeout-minutes=355 及 6 小时硬上限匹配
           T1=$(TZ='Asia/Shanghai' date -d "today $WANT" +%s)
           T2=$(TZ='Asia/Shanghai' date -d "today $FLOOR" +%s)
           TARGET=$(( T1 > T2 ? T1 : T2 ))
           NOW=$(TZ='Asia/Shanghai' date +%s)
           if [ "$NOW" -lt "$TARGET" ]; then
             S=$(( TARGET - NOW ))
+            if [ "$S" -gt $(( MAX_WAIT * 60 )) ]; then
+              echo "本次定时触发偏离设定时间点过远：需等待 $(( S / 60 )) 分钟，超过上限 ${MAX_WAIT} 分钟，放弃本次运行，不推送、不消耗推送/搜索额度。"
+              echo "如需当天推送：北京时间 15:10 之后手动触发本 workflow（手动触发不走等待，直接用收盘后数据）。"
+              exit 1
+            fi
             echo "早于目标时间（北京时间 $(TZ='Asia/Shanghai' date -d "@$TARGET" '+%H:%M')），等待 $(( S / 60 )) 分钟后继续"
             sleep "$S"
           else

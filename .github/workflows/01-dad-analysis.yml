@@ -8,7 +8,8 @@ name: 父亲每日股票分析
 #   只在仓库级配了一份，下方同名表达式会自动回落，无需重复配置。
 # - 运行时间写死，不读取 DAILY_RUN_TIME，因此没有 00 里的「判断是否运行」闸门；
 #   但保留与 00 相同的「收盘等待」步骤：GitHub schedule 可能提前数小时触发，早到时
-#   等到北京时间 18:20（且不早于 15:10 收盘后）再运行，避免推送盘中数据。
+#   等到北京时间 18:20（且不早于 15:10 收盘后）再运行，避免推送盘中数据；早到太离谱
+#   （需等待超过 320 分钟上限）时快速失败，收盘后可手动触发补跑。
 # - 并发组 dad-stock-analysis 与 00 的 stock-analysis 不同，两份不会互相排队或取消。
 
 on:
@@ -54,21 +55,30 @@ jobs:
   dad_analyze:
     runs-on: ubuntu-latest
     environment: DAD
-    # 须容纳「收盘等待」（定时早到时最长等约 6 小时）加分析时长（约 15 分钟），见下方收盘等待步骤。
-    timeout-minutes: 420
+    # 须容纳「收盘等待」（等待上限 320 分钟）加分析时长（约 15 分钟），并低于 GitHub 单任务
+    # 6 小时硬上限，见下方收盘等待步骤。
+    timeout-minutes: 355
     steps:
-      # 与 00-daily-analysis.yml 的「收盘等待」一致：schedule 可能提前数小时触发（2026-12 观察到
-      # 提前 2.5~5.5 小时），早到时等到北京时间 18:20（且不早于 15:10 收盘后）再运行；晚于则直接
-      # 运行；手动触发不等待。提前太久超出 timeout-minutes 时任务失败，不推送、不消耗额度。
+      # 与 00-daily-analysis.yml 的「收盘等待」一致：schedule 可能偏离数小时（2026-12 观察到
+      # 提前 2.5~5.5 小时、延迟约 10 小时），早到时等到北京时间 18:20（且不早于 15:10 收盘后）
+      # 再运行；晚于则直接运行；手动触发不等待。等待上限 320 分钟，偏离过远时快速失败，
+      # 不推送、不消耗额度，收盘后可手动触发补跑。
       - name: 收盘等待（定时早到时等到设定时间点再运行）
         if: github.event_name == 'schedule'
         run: |
+          FLOOR="15:10"   # A 股 15:00 收盘，留 10 分钟数据缓冲
+          MAX_WAIT=320    # 等待上限（分钟），须与 timeout-minutes=355 及 6 小时硬上限匹配
           T1=$(TZ='Asia/Shanghai' date -d 'today 18:20' +%s)
-          T2=$(TZ='Asia/Shanghai' date -d 'today 15:10' +%s)
+          T2=$(TZ='Asia/Shanghai' date -d "today $FLOOR" +%s)
           TARGET=$(( T1 > T2 ? T1 : T2 ))
           NOW=$(TZ='Asia/Shanghai' date +%s)
           if [ "$NOW" -lt "$TARGET" ]; then
             S=$(( TARGET - NOW ))
+            if [ "$S" -gt $(( MAX_WAIT * 60 )) ]; then
+              echo "本次定时触发偏离设定时间点过远：需等待 $(( S / 60 )) 分钟，超过上限 ${MAX_WAIT} 分钟，放弃本次运行，不推送、不消耗推送/搜索额度。"
+              echo "如需当天推送：北京时间 15:10 之后手动触发本 workflow（手动触发不走等待，直接用收盘后数据）。"
+              exit 1
+            fi
             echo "早于目标时间（北京时间 $(TZ='Asia/Shanghai' date -d "@$TARGET" '+%H:%M')），等待 $(( S / 60 )) 分钟后继续"
             sleep "$S"
           else
